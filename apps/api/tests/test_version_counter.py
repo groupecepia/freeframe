@@ -30,7 +30,7 @@ import apps.api.routers.assets as assets_module
 import apps.api.routers.upload as upload_module
 import apps.api.tasks.cleanup_tasks as cleanup
 from apps.api.models.asset import Asset, AssetType, AssetVersion, ProcessingStatus
-from apps.api.services.versions import next_version_number
+from apps.api.services.versions import VersionNumberConflict, next_version_number
 from apps.api.tests.test_version_numbering import _call, _seed
 
 
@@ -102,6 +102,49 @@ def test_the_number_is_burned_even_when_every_version_is_gone(real_db, monkeypat
 
     assert next_version_number(real_db, asset.id) == 8
     assert next_version_number(real_db, asset.id) == 9
+
+
+def test_an_explicit_version_number_is_reserved_and_advances_the_counter(real_db):
+    from apps.api.models.asset import Asset, AssetType
+    from apps.api.models.project import Project, ProjectType
+    from apps.api.models.user import User
+
+    owner = User(email=f"explicit-{uuid.uuid4()}@t.local", name="t")
+    real_db.add(owner)
+    real_db.flush()
+    project = Project(name="t", project_type=ProjectType.personal, created_by=owner.id)
+    real_db.add(project)
+    real_db.flush()
+    asset = Asset(project_id=project.id, name="clip", asset_type=AssetType.video, created_by=owner.id)
+    real_db.add(asset)
+    real_db.flush()
+
+    assert next_version_number(real_db, asset.id, requested_number=3) == 3
+    real_db.expire(asset)
+    assert asset.last_version_number == 3
+    assert next_version_number(real_db, asset.id) == 4
+
+
+def test_an_explicit_version_number_cannot_reuse_a_skipped_number(real_db):
+    from apps.api.models.asset import Asset, AssetType
+    from apps.api.models.project import Project, ProjectType
+    from apps.api.models.user import User
+
+    owner = User(email=f"explicit-{uuid.uuid4()}@t.local", name="t")
+    real_db.add(owner)
+    real_db.flush()
+    project = Project(name="t", project_type=ProjectType.personal, created_by=owner.id)
+    real_db.add(project)
+    real_db.flush()
+    asset = Asset(project_id=project.id, name="clip", asset_type=AssetType.video, created_by=owner.id)
+    real_db.add(asset)
+    real_db.flush()
+    assert next_version_number(real_db, asset.id, requested_number=3) == 3
+
+    with pytest.raises(VersionNumberConflict):
+        next_version_number(real_db, asset.id, requested_number=2)
+
+    assert next_version_number(real_db, asset.id) == 4
 
 
 @pytest.fixture

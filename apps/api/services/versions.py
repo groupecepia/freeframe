@@ -7,6 +7,7 @@ hands out different answers for the same asset depending on which route the
 client happened to take.
 """
 import uuid
+from typing import Optional
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
@@ -22,8 +23,22 @@ from ..models.asset import Asset, AssetVersion, ProcessingStatus
 UNVIEWABLE_STATUSES = (ProcessingStatus.uploading, ProcessingStatus.failed)
 
 
-def next_version_number(db: Session, asset_id: uuid.UUID) -> int:
+class VersionNumberConflict(Exception):
+    """An explicitly requested version number has already been used or skipped."""
+
+    def __init__(self, requested_number: int):
+        super().__init__(f"Version v{requested_number} has already been used or skipped.")
+        self.requested_number = requested_number
+
+
+def next_version_number(
+    db: Session, asset_id: uuid.UUID, requested_number: Optional[int] = None,
+) -> int:
     """Take the next version number for an asset, and burn it.
+
+    `requested_number` is for watched-folder filenames ending in `_vN`. It must be
+    higher than the counter and every version row, including soft-deleted rows. The
+    atomic update both reserves that exact number and keeps all lower numbers burned.
 
     Numbers come from `Asset.last_version_number`, a counter that only goes up,
     not from the version rows. Counting the rows freed a number as soon as the
@@ -59,6 +74,25 @@ def next_version_number(db: Session, asset_id: uuid.UUID) -> int:
         .where(AssetVersion.asset_id == asset_id)
         .scalar_subquery()
     )
+    if requested_number is not None:
+        if requested_number < 1:
+            raise ValueError("A version number must be positive.")
+        number = db.execute(
+            update(Asset)
+            .where(
+                Asset.id == asset_id,
+                Asset.last_version_number < requested_number,
+                highest_row < requested_number,
+            )
+            .values(
+                last_version_number=requested_number,
+                updated_at=Asset.updated_at,
+            )
+            .returning(Asset.last_version_number)
+        ).scalar_one_or_none()
+        if number is None:
+            raise VersionNumberConflict(requested_number)
+        return number
     return db.execute(
         update(Asset)
         .where(Asset.id == asset_id)

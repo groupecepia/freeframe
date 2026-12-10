@@ -53,7 +53,7 @@ from typing import Callable, Iterator, Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import exists, func, or_
+from sqlalchemy import Integer, exists, func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
@@ -73,7 +73,7 @@ from . import linked_media
 from . import media_source as source
 from . import s3_service
 from .storage import choose_part_size, upload_guard_error
-from .versions import next_version_number
+from .versions import VersionNumberConflict, next_version_number
 from .watched_folders import (
     OUTSIDE_SCOPE_MESSAGE, covering_folder, get_scope, project_folders, scope_allows,
 )
@@ -632,6 +632,13 @@ def _select_candidate(ctx: _Pass) -> Optional[uuid.UUID]:
                 WatchedFolderFile.id.label("id"),
                 WatchedFolderFile.project_id.label("project_id"),
                 WatchedFolderFile.updated_at.label("updated_at"),
+            func.coalesce(
+                func.substring(
+                    WatchedFolderFile.relative_path,
+                    r"(?i)_v([1-9][0-9]*)\.[^/.]+$",
+                ).cast(Integer),
+                0,
+            ).label("source_version_order"),
             )
             .join(WatchedFolder, WatchedFolder.id == WatchedFolderFile.watched_folder_id)
             .join(Project, Project.id == WatchedFolderFile.project_id)
@@ -653,12 +660,19 @@ def _select_candidate(ctx: _Pass) -> Optional[uuid.UUID]:
         per_project = (
             query.distinct(WatchedFolderFile.project_id)
             .order_by(
-                WatchedFolderFile.project_id, WatchedFolderFile.updated_at, WatchedFolderFile.id
+                WatchedFolderFile.project_id,
+                "source_version_order",
+                WatchedFolderFile.updated_at,
+                WatchedFolderFile.id,
             )
             .subquery()
         )
         found = (
-            db.query(per_project.c.id).order_by(per_project.c.updated_at, per_project.c.id).first()
+            db.query(per_project.c.id).order_by(
+                per_project.c.source_version_order,
+                per_project.c.updated_at,
+                per_project.c.id,
+            ).first()
         )
     return found[0] if found is not None else None
 
@@ -809,30 +823,76 @@ def _drop_attempt(
 
 # ── Importing one file ───────────────────────────────────────────────────────
 
-def _asset_name(path: str) -> str:
-    """The asset's name, the way the web upload names one: the file name without its last
-    extension, kept whole when nothing is left."""
+_VERSIONED_TITLE = re.compile(r"(?P<title>.+)_v(?P<number>[1-9]\d*)$", re.IGNORECASE)
+
+
+def _source_identity(path: str) -> str:
+    """The source path without a final `_vN` marker, preserving its folder and extension."""
     base = unicodedata.normalize("NFC", source.base_name(path))
-    stem = re.sub(r"\.[^/.]+$", "", base)
-    return (stem or base)[:255]
+    stem, extension = os.path.splitext(base)
+    match = _VERSIONED_TITLE.fullmatch(stem)
+    if match:
+        stem = match.group("title")
+    return source.join_path(source.parent_path(path), stem + extension)
+
+
+def _source_version_number(path: str) -> Optional[int]:
+    """The explicit version in a source filename, if it ends in `_vN` before its extension."""
+    stem, _ = os.path.splitext(source.base_name(path))
+    match = _VERSIONED_TITLE.fullmatch(unicodedata.normalize("NFC", stem))
+    return int(match.group("number")) if match else None
+
+
+def _asset_name(path: str) -> str:
+    """The asset title: filename without its extension or final `_vN` marker."""
+    identity = _source_identity(path)
+    stem, _ = os.path.splitext(source.base_name(identity))
+    return (stem or source.base_name(path))[:255]
 
 
 def _previous_asset_id(db: Session, job: _Job) -> Optional[uuid.UUID]:
-    """Use the source path, not the editable display name, to find a file's asset."""
-    found = (
-        db.query(Asset.id)
+    """Find a previous version by source path, not the editable display name."""
+    identity = _source_identity(job.path)
+    identity_stem, _ = os.path.splitext(source.base_name(identity))
+    prefix = source.join_path(source.parent_path(identity), identity_stem)
+    candidates = (
+        db.query(Asset.id, WatchedFolderFile.relative_path)
         .join(WatchedFolderFile, WatchedFolderFile.asset_id == Asset.id)
         .filter(
             WatchedFolderFile.project_id == job.project_id,
-            WatchedFolderFile.relative_path == job.path,
             WatchedFolderFile.status == WatchedFileStatus.imported,
+            WatchedFolderFile.relative_path.startswith(prefix, autoescape=True),
             Asset.project_id == job.project_id,
             Asset.deleted_at.is_(None),
         )
         .order_by(WatchedFolderFile.imported_at.desc(), WatchedFolderFile.id.desc())
-        .first()
+        .all()
     )
-    return found[0] if found is not None else None
+    return next(
+        (asset_id for asset_id, path in candidates if _source_identity(path) == identity),
+        None,
+    )
+
+
+def _import_version_number(
+    db: Session, job: _Job, asset_id: uuid.UUID, *, new_asset: bool,
+) -> int:
+    """Reserve the explicit `_vN`, or start an unversioned asset at V1."""
+    requested = _source_version_number(job.path)
+    if requested is None:
+        if new_asset:
+            return next_version_number(db, asset_id)
+        raise _Failed(
+            "This source path was already imported. Keep the existing file and add the new "
+            "version as a separate file ending in _vN, for example clip_v2.mp4."
+        )
+    try:
+        return next_version_number(db, asset_id, requested_number=requested)
+    except VersionNumberConflict:
+        raise _Failed(
+            f"The filename requests v{requested}, but that number has already been used "
+            "or skipped for this asset. Use a higher _vN suffix."
+        ) from None
 
 
 def _record_asset(
@@ -1031,7 +1091,9 @@ def _initiate(ctx: _Pass, job: _Job) -> _VersionInfo:
             if folder is None or author is None:
                 raise _Paused()
             _record_asset(db, job, asset_id, author, new=previous_asset_id is None)
-            number = next_version_number(db, asset_id)
+            number = _import_version_number(
+                db, job, asset_id, new_asset=previous_asset_id is None,
+            )
             db.add(AssetVersion(
                 id=version_id,
                 asset_id=asset_id,
@@ -1321,7 +1383,9 @@ def _link_file(ctx: _Pass, job: _Job, src: source.SourceFile) -> None:
             if folder is None or author is None or folder.storage_mode != StorageMode.link:
                 raise _Paused()
             asset = _record_asset(db, job, asset_id, author, new=previous_asset_id is None)
-            number = next_version_number(db, asset_id)
+            number = _import_version_number(
+                db, job, asset_id, new_asset=previous_asset_id is None,
+            )
             asset.updated_at = now
             db.add(AssetVersion(
                 id=version_id,
